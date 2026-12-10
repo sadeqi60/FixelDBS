@@ -251,6 +251,8 @@ function render({ model, el }) {
   const loadingAtlases = new Set();
   let atlasCatFilter = "All";
   let atlasLibSearch = "";
+  let contactRoisOnlyOnLoad = true;
+  let atlasFilterStatus = "";
   const mriMeta = model.get("mri_meta") || {};
   const brainMeta = model.get("brain_meta") || {};
   const mniRefMeta = model.get("mni_ref_meta") || {};
@@ -823,7 +825,60 @@ function render({ model, el }) {
   const structEntries = [];
   const meshList = [];
 
+  // Helper: test whether a structure entry contains or directly touches any contact of any enabled lead
+  function getAllEnabledContactPts() {
+    const pts = [];
+    for (const lead of leads) {
+      if (!lead.enabled) continue;
+      const { list } = getLeadContacts(lead);
+      const rPad = Math.max(2.2, lead.vtaRadiusMm || 2.5);
+      for (const c of list) pts.push({ x: c.center[0], y: c.center[1], z: c.center[2], r: rPad });
+    }
+    return pts;
+  }
+
+  function structureContainsContacts(entry, contactPts) {
+    if (!contactPts.length) return false;
+    const bb = entry.meta.bbox;
+    const pts = entry.pts;
+    for (const cp of contactPts) {
+      const r = cp.r;
+      if (bb) {
+        if (cp.x < bb[0][0] - r || cp.x > bb[1][0] + r ||
+            cp.y < bb[0][1] - r || cp.y > bb[1][1] + r ||
+            cp.z < bb[0][2] - r || cp.z > bb[1][2] + r) continue;
+      }
+      const r2 = r * r;
+      for (let i = 0; i < pts.length; i += 3) {
+        const dx = pts[i] - cp.x, dy = pts[i + 1] - cp.y, dz = pts[i + 2] - cp.z;
+        if (dx * dx + dy * dy + dz * dz <= r2) return true;
+      }
+    }
+    return false;
+  }
+
+  function filterVisibleToLeadContacts(onlySlug = null) {
+    const cPts = getAllEnabledContactPts();
+    if (!onlySlug) visibleStructCodes.clear();
+    let hitCount = 0;
+    for (const en of structEntries) {
+      if (onlySlug && en.meta.atlas !== onlySlug) continue;
+      const k = structKey(en.meta);
+      const hit = structureContainsContacts(en, cPts);
+      if (hit) {
+        visibleStructCodes.add(k);
+        en.mesh.visible = visibleHemi[en.meta.hemi];
+        hitCount++;
+      } else {
+        visibleStructCodes.delete(k);
+        en.mesh.visible = false;
+      }
+    }
+    return hitCount;
+  }
+
   function addStructuresFromPack(structs, binU8, makeVisible = false) {
+    const added = [];
     for (const s of structs) {
       const verts = new Float32Array(binU8.buffer, binU8.byteOffset + s.vOff, s.nVerts * 3);
       const norms = new Float32Array(binU8.buffer, binU8.byteOffset + s.nOff, s.nVerts * 3);
@@ -851,8 +906,11 @@ function render({ model, el }) {
       mesh.visible = visibleStructCodes.has(k) && visibleHemi[s.hemi];
       atlasGroup.add(mesh);
       meshList.push(mesh);
-      structEntries.push({ meta: s, mesh, mat, pts });
+      const entry = { meta: s, mesh, mat, pts };
+      structEntries.push(entry);
+      added.push(entry);
     }
+    return added;
   }
   addStructuresFromPack(meshesMeta, meshesU8, false);
 
@@ -933,7 +991,13 @@ function render({ model, el }) {
         const binU8 = new Uint8Array(await binResp.arrayBuffer());
         const structs = metaJson.structures || [];
         meshesMeta.push(...structs);
-        addStructuresFromPack(structs, binU8, true);
+        addStructuresFromPack(structs, binU8, !contactRoisOnlyOnLoad);
+        if (contactRoisOnlyOnLoad) {
+          const hits = filterVisibleToLeadContacts(slug);
+          atlasFilterStatus = `<b>${catItem.name}</b>: showing <b>${hits}</b> / ${structs.length} ROIs containing lead contacts.`;
+        } else {
+          atlasFilterStatus = `<b>${catItem.name}</b>: loaded all ${structs.length} ROIs.`;
+        }
       }
       if (catItem.nTracts > 0) {
         const [tMetaR, tBinR] = await Promise.all([
@@ -1183,6 +1247,10 @@ function render({ model, el }) {
         }
         const c = getActiveLeadCentroid(leads[0]);
         slicePos = { x: c[0], y: c[1], z: c[2] };
+        if (contactRoisOnlyOnLoad) {
+          const hits = filterVisibleToLeadContacts(null);
+          atlasFilterStatus = `Auto-filtered to <b>${hits}</b> ROIs containing reconstructed lead contacts.`;
+        }
       }
     }
     updateAll(true);
@@ -2684,6 +2752,15 @@ function render({ model, el }) {
           <label class="fdbs-item-check"><input type="checkbox" id="h-rh" ${visibleHemi.rh ? "checked" : ""}/> Right</label>
           <label class="fdbs-item-check"><input type="checkbox" id="h-mid" ${visibleHemi.midline ? "checked" : ""}/> Midline</label>
         </div>
+        <label class="fdbs-item-check" title="When loading an atlas, automatically show only ROIs containing lead contacts and hide all others">
+          <input type="checkbox" id="fdbs-contact-rois-only" ${contactRoisOnlyOnLoad ? "checked" : ""}/>
+          <span>Auto-show only ROIs containing lead contacts</span>
+        </label>
+        <div class="fdbs-row" style="gap:6px;">
+          <button class="fdbs-btn active" id="fdbs-filter-contact-rois" style="flex:1;font-size:12px;">Show Contact ROIs Only</button>
+          <button class="fdbs-btn" id="fdbs-show-all-rois" style="font-size:12px;">Show All</button>
+        </div>
+        ${atlasFilterStatus ? `<div class="fdbs-log" style="font-size:11.5px;">${atlasFilterStatus}</div>` : ""}
       `;
       tabBody.appendChild(optCard);
 
@@ -2823,6 +2900,22 @@ function render({ model, el }) {
         mriContrast.contrast = parseFloat(e.target.value);
         optCard.querySelector("#v-con").textContent = mriContrast.contrast.toFixed(1);
         updateMRISlices();
+      });
+      optCard.querySelector("#fdbs-contact-rois-only").addEventListener("change", (e) => {
+        contactRoisOnlyOnLoad = e.target.checked;
+      });
+      optCard.querySelector("#fdbs-filter-contact-rois").addEventListener("click", () => {
+        const hits = filterVisibleToLeadContacts(null);
+        atlasFilterStatus = `Filtered all loaded atlases: showing <b>${hits}</b> ROIs containing lead contacts.`;
+        renderSidebar();
+      });
+      optCard.querySelector("#fdbs-show-all-rois").addEventListener("click", () => {
+        for (const en of structEntries) {
+          visibleStructCodes.add(structKey(en.meta));
+          en.mesh.visible = visibleHemi[en.meta.hemi];
+        }
+        atlasFilterStatus = `Showing all <b>${structEntries.length}</b> loaded ROIs.`;
+        renderSidebar();
       });
       ["lh", "rh", "midline"].forEach((h) => {
         optCard.querySelector(`#h-${h === "midline" ? "mid" : h}`).addEventListener("change", (e) => {
