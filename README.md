@@ -37,13 +37,3 @@
 5. **Publication Exports:** Atlas SVG, Data CSV, Multi-Page PDF Report (with glassy 3D annotations), JSON, and ZIP of All.
 
 ---
-
-## Deploy to GitHub Pages
-
-```bash
-cd FixelDBS
-git remote add origin https://sadeqi60@github.com/sadeqi60/FixelDBS.git
-git config http.postBuffer 524288000
-git push -u origin main
-```
-Enable **Settings → Pages → Source: GitHub Actions** and your app will deploy to `https://sadeqi60.github.io/FixelDBS/`.
